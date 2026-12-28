@@ -1,6 +1,7 @@
-"""在统一的 30 米网格上按季镶嵌并裁剪河南省影像。示例参数为 --year 2024 --season 05-06。"""
+"""按自定义研究区、年份和月份镶嵌四波段，默认使用河南示例。"""
 import argparse
 import csv
+import hashlib
 import math
 import shutil
 from contextlib import ExitStack
@@ -17,11 +18,11 @@ from rasterio.vrt import WarpedVRT
 from rasterio.warp import transform as transform_coordinates, transform_bounds
 from rasterio.windows import Window, bounds as window_bounds, transform as window_transform
 
+from regions import add_period_args, periods, months, prefix as period_prefix
 from example_paths import PROCESSED, BOUNDARY, MOSAICS
 
 BANDS = ("red", "nir08", "swir16", "swir22")
 SENSORS = ("LT05_", "LE07_", "LC08_", "LC09_")
-SEASONS = {"05-06": ("05", "06"), "09-10": ("09", "10")}
 NODATA = -9999.0
 TILE = 1024
 DEFAULT_MIN_FREE_GB = 10
@@ -65,7 +66,7 @@ def common_valid(values):
 
 
 def scene_score(sources, crs, target, province, footprint):
-    """以省界和源景外框的交集为分母，估算该景四波段共同有效比例。"""
+    """以研究区边界和源景外框的交集为分母，估算该景四波段共同有效比例。"""
     transform, width, height = target
     in_scene = province & geometry_mask(
         [footprint], out_shape=(height, width), transform=transform, invert=True
@@ -73,7 +74,7 @@ def scene_score(sources, crs, target, province, footprint):
     covered = int(in_scene.sum())
     if covered == 0:
         return 0.0, 0, 0
-    # Score on a 300 m sample of the province, with full-resolution selection below.
+    # Score on a sample of the study area, with full-resolution selection below.
     rr, cc = np.where(in_scene)
     window = Window(int(cc.min()), int(rr.min()), int(np.ptp(cc)) + 1, int(np.ptp(rr)) + 1)
     with ExitStack() as sample_stack:
@@ -86,13 +87,13 @@ def scene_score(sources, crs, target, province, footprint):
     return usable / covered, usable, covered
 
 
-def discover(directory, years):
+def discover(directory, dates):
     """按景归集四波段，优先使用按景分目录的数据，缺波段时停止。"""
     by_band = {band: {} for band in BANDS}
     for band in BANDS:
         for path in directory.glob(f"*/*_{band}.tif"):
             scene = path.name.removesuffix(f"_{band}.tif")
-            if not scene.startswith(SENSORS) or scene.split("_")[3][:4] not in years:
+            if not scene.startswith(SENSORS) or len(scene.split("_")) < 4 or scene.split("_")[3][:6] not in dates:
                 continue
             if path.parent.name not in (scene, band):
                 continue
@@ -130,10 +131,12 @@ def recover_unreadable(scene_files, names, raw_root, work_dir, min_free_bytes):
 
 def run_season(output, prefix, season, names, scene_files, geometry, province_bounds, crs, target, year,
                min_free_bytes):
-    """生成一期四波段镶嵌图、来源索引、观测次数、省界掩膜及统计信息。"""
+    """生成一期四波段镶嵌图、来源索引、观测次数、研究区边界掩膜及统计信息。"""
     transform, width, height = target
-    coarse = grid(province_bounds, 300)
+    coarse = grid(province_bounds, transform.a * 10)
     coarse_mask = geometry_mask([geometry], out_shape=(coarse[2], coarse[1]), transform=coarse[0], invert=True)
+    if not coarse_mask.any() and width * height <= 4_000_000:
+        coarse, coarse_mask = target, geometry_mask([geometry], out_shape=(height, width), transform=transform, invert=True)
     records = []
     province_pixels = observed_pixels = multi_pixels = 0
     with ExitStack() as stack:
@@ -146,6 +149,9 @@ def run_season(output, prefix, season, names, scene_files, geometry, province_bo
                 ) or src.crs is None:
                     raise ValueError(f"Unexpected input grid or encoding: {src.name}")
             b = transform_bounds(ref.crs, crs, *ref.bounds, densify_pts=41)
+            west, south, east, north = province_bounds
+            if b[0] >= east or b[1] >= north or b[2] <= west or b[3] <= south:
+                continue
             # Source raster rectangle, with densified edges to account for projection.
             left, bottom, right, top = ref.bounds
             t = np.linspace(0, 1, 42)
@@ -159,7 +165,9 @@ def run_season(output, prefix, season, names, scene_files, geometry, province_bo
             score, usable, possible = scene_score(sources, crs, coarse, coarse_mask, footprint)
             readers = [aligned_reader(stack, src, crs, target) for src in sources]
             records.append((score, name, b, readers, usable, possible))
-        # 300 米抽样决定整景优先级，同分按景号排序。实际选取使用 30 米网格。
+        # 抽样得分决定整景优先级，同分按景号排序。实际选取使用目标网格。
+        if not records:
+            raise ValueError(f"{prefix}: 没有影像与研究区外框相交")
         records.sort(key=lambda item: (-item[0], item[1]))
         profile = dict(driver="GTiff", width=width, height=height, count=1,
                        crs=crs, transform=transform, tiled=True, blockxsize=256,
@@ -207,7 +215,7 @@ def run_season(output, prefix, season, names, scene_files, geometry, province_bo
                 province_pixels += int(inside.sum())
                 observed_pixels += int(np.count_nonzero(index))
                 multi_pixels += int((count > 1).sum())
-                # 省内无观测为 0，省外为 65535。来源编号从 1 开始，对应 sources.csv。
+                # 区内无观测为 0，区外为 65535。来源编号从 1 开始，对应 sources.csv。
                 count[~inside] = 65535
                 for band, data in zip(BANDS, values):
                     outputs[band].write(data, 1, window=w)
@@ -234,64 +242,86 @@ def run_season(output, prefix, season, names, scene_files, geometry, province_bo
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--input", type=Path, default=PROCESSED)
-    parser.add_argument("--boundary", type=Path, default=BOUNDARY)
+    parser.add_argument("--boundary", type=Path, help="研究区多边形文件，默认使用河南示例边界")
     parser.add_argument("--output", type=Path, default=MOSAICS)
-    parser.add_argument("--year", type=int, help="Process one year instead of a year range")
-    parser.add_argument("--end-year", type=int, default=2024,
-                        help="Last year in a batch starting in 1994 (default: 2024)")
-    parser.add_argument("--season", choices=SEASONS, help="Process only this seasonal window")
+    add_period_args(parser)
+    parser.add_argument("--filter-field", help="筛选边界的字段名，如 adcode 或 NAME")
+    parser.add_argument("--filter-value", help="与字段精确匹配的值")
+    parser.add_argument("--resolution", type=float, default=30, help="输出像元边长，单位米")
     parser.add_argument("--raw-fallback", type=Path,
                         help="Recreate unreadable source scenes temporarily from this raw directory")
     parser.add_argument("--min-free-gb", type=int, default=DEFAULT_MIN_FREE_GB,
                         help="Minimum decimal GB to preserve on the output drive (default: 10)")
     parser.add_argument("--crs", default="EPSG:6933", help="Projected CRS in metres, default equal-area EPSG:6933")
+    parser.set_defaults(region=None)
     args = parser.parse_args()
     crs = rio.crs.CRS.from_user_input(args.crs)
     if not crs.is_projected or not math.isclose(crs.linear_units_factor[1], 1.0):
         parser.error("--crs must be projected with metre units")
-    if args.year is not None and not 1994 <= args.year <= 2024:
-        parser.error("--year must be in 1994–2024")
-    if not 1994 <= args.end_year <= 2024:
-        parser.error("--end-year must be in 1994–2024")
+    if args.boundary is not None and args.region is None:
+        parser.error("自定义边界请同时指定 --region，避免误用河南示例名称")
+    args.region = args.region if args.region is not None else "Henan"
+    selected = periods(parser, args)
+    if not math.isfinite(args.resolution) or args.resolution <= 0:
+        parser.error("--resolution 必须是有限正数")
+    if (args.filter_field is None) != (args.filter_value is None):
+        parser.error("--filter-field 和 --filter-value 必须一起使用")
+    if args.region != "Henan" and args.boundary is None:
+        parser.error("自定义地区必须用 --boundary 指定边界")
     if args.min_free_gb < 1:
         parser.error("--min-free-gb must be at least 1")
     min_free_bytes = args.min_free_gb * 10**9
-    years = {str(args.year)} if args.year is not None else {str(year) for year in range(1994, args.end_year + 1)}
-    scene_files = discover(args.input, years)
-    groups = {(year, season): [] for year in sorted(years) for season in SEASONS
-              if args.season is None or season == args.season}
+    # 一个成像月可以落入多个自定义窗口，跨年时只取下一年相应月份。
+    groups = {key: [] for key in selected}
+    by_month = {}
+    for key in selected:
+        for date in months(*key):
+            by_month.setdefault(date, []).append(key)
+    scene_files = discover(args.input, by_month)
     for name in scene_files:
-        date = name.split("_")[3]
-        for season, months in SEASONS.items():
-            key = (date[:4], season)
-            if key in groups and date[4:6] in months:
-                groups[key].append(name)
+        for key in by_month[name.split("_")[3][:6]]:
+            groups[key].append(name)
     empty = [f"{year} {season}" for (year, season), names in groups.items() if not names]
     if empty:
         parser.error(f"No input scenes for: {', '.join(empty)}")
-    boundary = gpd.read_file(args.boundary, engine="pyogrio")
-    # 有行政代码时仅取河南省，无该字段时合并输入文件中的全部多边形。
-    if "adcode" in boundary:
-        boundary = boundary[boundary["adcode"].astype(str) == "410000"]
+    boundary = gpd.read_file(args.boundary or BOUNDARY, engine="pyogrio")
+    # 自定义文件默认合并全部多边形。只有内置河南示例沿用历史筛选规则。
+    field, value = args.filter_field, args.filter_value
+    if field is None and args.boundary is None and "adcode" in boundary:
+        field, value = "adcode", "410000"
+    if field is not None:
+        if field not in boundary.columns:
+            parser.error(f"找不到边界字段 {field}")
+        boundary = boundary[boundary[field].notna() & (boundary[field].astype(str) == value)]
+        if boundary.empty:
+            parser.error(f"没有匹配的边界要素 {field}={value}")
     if boundary.empty or boundary.crs is None or boundary.geometry.is_empty.any() or not boundary.is_valid.all():
         parser.error("Boundary is empty, invalid, or missing its CRS")
     if not boundary.geometry.geom_type.isin(["Polygon", "MultiPolygon"]).all():
         parser.error("Boundary must contain polygons")
     geom = boundary.to_crs(crs.to_wkt()).geometry.union_all()
-    target = grid(geom.bounds, 30)
+    if geom.is_empty or not geom.is_valid or not np.isfinite(geom.bounds).all():
+        parser.error("边界投影后无效，请检查研究区和投影的适用范围")
+    target = grid(geom.bounds, args.resolution)
+    boundary_hash = hashlib.sha256(geom.wkb).hexdigest()
     args.output.mkdir(parents=True, exist_ok=True)
     with rio.Env(GDAL_CACHEMAX=256 * 1024 * 1024):
         for (year, season), names in groups.items():
-            prefix = f"Henan_Landsat_{year}_{season.replace('-', '_')}"
+            prefix = period_prefix(args.region, year, season)
             destination = args.output / prefix
             expected_tiffs = (*BANDS, "source_index", "valid_count", "province_mask")
             summary_name = f"{prefix}_coverage.csv"
-            # 仅检查文件清单和大小。输入或参数变化时，请指定新的输出目录。
+            # 跳过前核对边界和网格。源景内容变化时仍需指定新目录。
             if destination.exists():
                 expected = [f"{prefix}_{key}.tif" for key in expected_tiffs]
                 expected.extend((f"{prefix}_sources.csv", summary_name))
                 if all((destination / name).is_file() and (destination / name).stat().st_size
                        for name in expected):
+                    with rio.open(destination / f"{prefix}_red.tif") as old:
+                        if old.tags().get("boundary_sha256") != boundary_hash:
+                            raise FileExistsError(f"边界不同或旧成果缺少边界记录，请更换输出目录: {destination}")
+                        if old.crs != crs or (old.transform, old.width, old.height) != target:
+                            raise FileExistsError(f"已有网格与当前参数不同，请更换输出目录: {destination}")
                     print(f"{prefix}: existing complete output, skipped", flush=True)
                     continue
                 raise FileExistsError(f"Incomplete output already exists: {destination}")
@@ -305,6 +335,8 @@ def main():
                                        min_free_bytes)
                 summary = run_season(stage, prefix, season, names, period_files, geom.__geo_interface__,
                                      geom.bounds, crs.to_string(), target, year, min_free_bytes)
+                with rio.open(stage / f"{prefix}_red.tif", "r+") as red:
+                    red.update_tags(boundary_sha256=boundary_hash, region=args.region)
                 with (stage / summary_name).open("w", newline="", encoding="utf-8-sig") as stream:
                     writer = csv.DictWriter(stream, fieldnames=list(summary))
                     writer.writeheader()

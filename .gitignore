@@ -6,6 +6,8 @@
 !/README.md
 !/environment.yml
 !/example_paths.py
+!/regions.py
+!/test_regions.py
 !/export_reflectance_report.py
 !/henan_landsat_mosaic.py
 !/henan_landsat_ndvi.py

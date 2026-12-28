@@ -1,4 +1,4 @@
-"""使用同一期红光、近红外和省界掩膜计算 NDVI。示例参数为 --year 2024 --season 05_06。"""
+"""使用同一期红光、近红外和研究区掩膜计算 NDVI。示例参数为 --year 2024 --season 05_06。"""
 import argparse
 import csv
 import hashlib
@@ -14,20 +14,22 @@ from rasterio.windows import Window
 
 from example_paths import MOSAICS, NDVI
 
-SEASONS = ("05_06", "09_10")
+from regions import add_period_args, periods, prefix as period_prefix
+
 NODATA = -9999.0
 TILE = 1024
 
 
-def paths(year, season, mosaics=MOSAICS, output=NDVI):
+def paths(year, season, mosaics=MOSAICS, output=NDVI, region="Henan"):
     """优先使用镶嵌脚本生成的标准文件名，兼容 2024 年旧版前缀。"""
-    period = f"Henan_Landsat_{year}_{season}"
+    season = season.replace("-", "_")
+    period = period_prefix(region, year, season)
     folder = mosaics / period
     prefix = period
-    if year == 2024 and not (folder / f"{period}_red.tif").exists():
+    if region == "Henan" and year == 2024 and not (folder / f"{period}_red.tif").exists():
         prefix = f"HN_2024_{season.replace('_', '-')}_Landsat"
     inputs = [folder / f"{prefix}_{band}.tif" for band in ("red", "nir08", "province_mask")]
-    target = output / str(year) / f"Henan_Landsat_NDVI_{year}_{season}.tif"
+    target = output / str(year) / f"{region}_Landsat_NDVI_{year}_{season}.tif"
     return inputs, target
 
 
@@ -93,19 +95,21 @@ def verify(path, reference, expected, inputs):
         if (digest.hexdigest() != tags["pixel_sha256"] or valid != int(tags["valid_pixels"]) or
                 outside != int(tags["outside_unit_range"]) or
                 valid + int(tags["zero_denominator"]) != expected[1] or
-                int(tags["province_pixels"]) != expected[0] or not checked):
+                int(tags["province_pixels"]) != expected[0] or (valid > 0 and not checked)):
             raise ValueError(f"NDVI verification failed: {path}")
         return valid, outside, int(tags["zero_denominator"]), checked
 
 
-def process(year, season, mosaics=MOSAICS, output_dir=NDVI):
+def process(year, season, mosaics=MOSAICS, output_dir=NDVI, region="Henan"):
     """计算一期 NDVI，先写入临时目录，回读验证后再保存。"""
-    paths_in, target = paths(year, season, mosaics, output_dir)
+    paths_in, target = paths(year, season, mosaics, output_dir, region)
     expected = expected_coverage(paths_in[0], season)
+    if not expected[1]:
+        raise ValueError(f"{target.name}: 研究区内没有有效观测，无法计算 NDVI")
     with ExitStack() as stack:
         inputs = [stack.enter_context(rio.open(p)) for p in paths_in]
         red, nir, province = inputs
-        if (red.crs.to_epsg() != 6933 or red.res != (30, 30) or
+        if (red.crs is None or not red.crs.is_projected or not all(math.isfinite(r) and r > 0 for r in red.res) or
                 any(layout(ds) != layout(red) or ds.count != 1 for ds in inputs) or
                 any(ds.nodata != NODATA or ds.dtypes != ("float32",) for ds in (red, nir))):
             raise ValueError(f"Input grid or encoding mismatch: {target.name}")
@@ -126,7 +130,7 @@ def process(year, season, mosaics=MOSAICS, output_dir=NDVI):
                     n = nir.read(1, window=window).astype("float64")
                     inside = province.read(1, window=window) == 1
                     joint = inside & np.isfinite(r) & np.isfinite(n) & (r != NODATA) & (n != NODATA)
-                    # 省外、任一波段缺测或分母为零时保留 NoData，分母为零单独计数。
+                    # 区外、任一波段缺测或分母为零时保留 NoData，分母为零单独计数。
                     denominator = n + r
                     mask = joint & (denominator != 0)
                     data = np.full(r.shape, NODATA, dtype="float32")
@@ -158,24 +162,21 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--input", type=Path, default=MOSAICS, help="各期镶嵌目录的上级目录")
     parser.add_argument("--output", type=Path, default=NDVI, help="按年份保存 NDVI 的根目录")
-    parser.add_argument("--year", type=int, choices=range(1994, 2025))
-    parser.add_argument("--season", choices=SEASONS)
+    add_period_args(parser)
     parser.add_argument("--workers", type=int, default=2, choices=range(1, 5))
     args = parser.parse_args()
-    years = [args.year] if args.year else range(1994, 2025)
-    periods = [(y, s) for y in years for s in SEASONS if not args.season or s == args.season]
+    requested = [(y, s.replace("-", "_")) for y, s in periods(parser, args)]
     with rio.Env(GDAL_CACHEMAX=256*1024**2), ThreadPoolExecutor(max_workers=args.workers) as pool:
-        jobs = [pool.submit(process, *period, args.input, args.output) for period in periods]
+        jobs = [pool.submit(process, *period, args.input, args.output, args.region) for period in requested]
         for i, job in enumerate(as_completed(jobs), 1):
             target, (valid, outside, zero, checked) = job.result()
             print(f"{i}/{len(jobs)} {target.name} valid={valid} outside={outside} "
                   f"zero={zero} checked={checked} bytes={target.stat().st_size}", flush=True)
-    if len(periods) == 62:
-        expected = {paths(*p, args.input, args.output)[1] for p in periods}
-        actual = set(args.output.glob("*/*.tif"))
-        if actual != expected or len({p.parent for p in actual}) != 31:
-            raise ValueError("Incomplete or unexpected NDVI file inventory")
-        print(f"Verified 31 years and 62 rasters, {sum(p.stat().st_size for p in actual)/1e9:.2f} GB")
+    # 只验证本次请求的地区与时段，允许同一根目录下并存多个地区。
+    expected = [paths(*p, args.input, args.output, args.region)[1] for p in requested]
+    if not all(path.is_file() and path.stat().st_size for path in expected):
+        raise ValueError("Incomplete NDVI file inventory")
+    print(f"{args.region}: verified {len(expected)} rasters")
 
 
 if __name__ == "__main__":
