@@ -2,7 +2,24 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-以河南省为例，将 Landsat 5、7、8、9 Collection 2 Level-2 地表反射率产品按季镶嵌，输出 30 米反射率和 NDVI。默认时段为 1994–2024 年的 5–6 月和 9–10 月。仓库不包含影像或行政边界。
+**Landsat 单景预处理适用于全球各地区。** 本项目以河南省为例，演示如何从单景预处理进一步完成分季镶嵌、边界裁剪和 30 米 NDVI 计算。仓库不包含影像或行政边界。
+
+## 其他地区如何使用
+
+**只做预处理时，无需行政边界，也无需修改代码。** `landsat_preprocess.py` 支持 Landsat 5、7、8、9 Collection 2 Level-2 地表反射率产品（L2SP 或 L2SR，T1 或 T2）。脚本按传感器应用质量掩膜和反射率转换，保留各景原有的坐标系与像元网格。河南示例的年份和月份限制不适用于这一步。
+
+安装环境后，按下文的命名规则整理目标地区的影像，用以下命令先检查文件，再批量处理。将示例目录替换为自己的路径。
+
+```bash
+python landsat_preprocess.py --input data/my_region/raw --output outputs/my_region/processed --dry-run
+python landsat_preprocess.py --input data/my_region/raw --output outputs/my_region/processed
+```
+
+**需要继续镶嵌或计算 NDVI 时**，请先检查河南示例中的以下设置。
+
+- **研究区边界**　镶嵌时用 `--input outputs/my_region/processed` 指向上一步的结果，用 `--boundary` 指定目标区域的多边形文件。如果文件含 `adcode` 字段，脚本会只选河南省（`410000`）。请修改筛选条件，或单独导出仅含目标区域且不带该字段的边界文件。没有该字段时，脚本会合并文件中的全部多边形。
+- **时段和命名**　镶嵌和 NDVI 脚本当前限定为 1994–2024 年的 5–6 月和 9–10 月，输出名称含 `Henan`。如需按当地作物生长季调整月份或更换地区名称，请同步修改两个脚本的时段、目录和文件名规则。
+- **空间网格**　NDVI 脚本要求 EPSG:6933、30 米网格。若为目标地区选用其他投影，请同步调整 NDVI 的网格校验。
 
 ## 安装
 
@@ -19,7 +36,7 @@ conda activate landsat-processing
 
 默认路径集中在 `example_paths.py`，相对于该文件解析。命令行传入的相对路径以当前工作目录为准。
 
-- 将河南省边界放在 `data/boundary/henan.shp`，保留配套文件和坐标系。若存在 adcode 字段，脚本只选取 410000。
+- 仅在运行河南省镶嵌示例时，需将省界放在 `data/boundary/henan.shp`，保留配套文件和坐标系。
 - 在 `data/raw/` 下每景建一个目录。示例景号为 `LC08_L2SP_122037_20240908_02_T1`。目录名和文件名前缀均用此类简化景号，不含产品处理日。
 - 每景需要六个单波段 UInt16 GeoTIFF。比如红光文件名为 `LC08_L2SP_122037_20240908_02_T1_red.tif`。标准产品文件需要先按下表整理命名。请使用未应用比例因子和偏移量的原始整数值。
 
